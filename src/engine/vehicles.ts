@@ -29,8 +29,20 @@ const hdrBasic = (hex: string, intensity = 1): THREE.MeshBasicMaterial =>
  * - 5 twin-spoke alloy star pattern + center lock lug nut
  * - Slotted steel brake rotor + fixed glowing Brembo-style caliper
  */
+interface SharedWheelGeos {
+  tire: THREE.CylinderGeometry;
+  lip: THREE.TorusGeometry;
+  barrel: THREE.CylinderGeometry;
+  rotor: THREE.CylinderGeometry;
+  spoke: THREE.BoxGeometry;
+  hub: THREE.CylinderGeometry;
+  caliper: THREE.BoxGeometry;
+  rotorMat: THREE.MeshStandardMaterial;
+}
+
 function buildAlloyWheel(
   isLeft: boolean,
+  geos: SharedWheelGeos,
   tireMat: THREE.Material,
   alloyMat: THREE.Material,
   darkRimMat: THREE.Material,
@@ -40,64 +52,44 @@ function buildAlloyWheel(
   const pivot = new THREE.Group();
   const spin = new THREE.Group();
   pivot.add(spin);
-
   const sideSign = isLeft ? -1 : 1;
 
-  // Wide low-profile tire carcass
-  const tireGeo = new THREE.CylinderGeometry(0.39, 0.39, 0.32, 24);
-  tireGeo.rotateZ(Math.PI / 2);
-  const tire = new THREE.Mesh(tireGeo, tireMat);
+  const tire = new THREE.Mesh(geos.tire, tireMat);
   tire.castShadow = true;
   tire.receiveShadow = true;
   spin.add(tire);
 
-  // Subtle curved outer sidewall lip
-  const rimLipGeo = new THREE.TorusGeometry(0.28, 0.025, 8, 24);
-  rimLipGeo.rotateY(Math.PI / 2);
-  const lip = new THREE.Mesh(rimLipGeo, alloyMat);
+  const lip = new THREE.Mesh(geos.lip, alloyMat);
   lip.position.x = sideSign * 0.145;
   spin.add(lip);
 
-  // Recessed inner dark barrel
-  const barrelGeo = new THREE.CylinderGeometry(0.275, 0.275, 0.27, 20);
-  barrelGeo.rotateZ(Math.PI / 2);
-  spin.add(new THREE.Mesh(barrelGeo, darkRimMat));
+  spin.add(new THREE.Mesh(geos.barrel, darkRimMat));
 
-  // Cross-drilled brake rotor disc
-  const rotorGeo = new THREE.CylinderGeometry(0.2, 0.2, 0.05, 18);
-  rotorGeo.rotateZ(Math.PI / 2);
-  const rotor = new THREE.Mesh(
-    rotorGeo,
-    new THREE.MeshStandardMaterial({ color: '#8896a8', roughness: 0.35, metalness: 0.9 })
-  );
+  const rotor = new THREE.Mesh(geos.rotor, geos.rotorMat);
   rotor.position.x = sideSign * 0.04;
   spin.add(rotor);
 
-  // 5 twin-spoke machined alloy face (10 slim angled spokes!)
+  // Batch all 10 spokes into 1 single InstancedMesh draw call per wheel (cuts 36 draw calls!)
+  const spokeInst = new THREE.InstancedMesh(geos.spoke, alloyMat, 10);
+  const d = new THREE.Object3D();
+  let sIdx = 0;
   for (let i = 0; i < 5; i++) {
     const baseAngle = (i / 5) * Math.PI * 2;
     for (const spread of [-0.14, 0.14]) {
-      const spoke = new THREE.Mesh(new THREE.BoxGeometry(0.032, 0.24, 0.028), alloyMat);
       const a = baseAngle + spread;
-      spoke.position.set(
-        sideSign * 0.135,
-        Math.cos(a) * 0.14,
-        Math.sin(a) * 0.14
-      );
-      spoke.rotation.x = -a;
-      spin.add(spoke);
+      d.position.set(sideSign * 0.135, Math.cos(a) * 0.14, Math.sin(a) * 0.14);
+      d.rotation.set(-a, 0, 0);
+      d.updateMatrix();
+      spokeInst.setMatrixAt(sIdx++, d.matrix);
     }
   }
+  spin.add(spokeInst);
 
-  // Center lock hub cap with cyan ring
-  const hubGeo = new THREE.CylinderGeometry(0.068, 0.075, 0.06, 12);
-  hubGeo.rotateZ(Math.PI / 2);
-  const hub = new THREE.Mesh(hubGeo, accentMat);
+  const hub = new THREE.Mesh(geos.hub, accentMat);
   hub.position.x = sideSign * 0.13;
   spin.add(hub);
 
-  // Fixed painted brake caliper (attached to pivot so it does NOT spin!)
-  const caliper = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.18, 0.11), caliperMat);
+  const caliper = new THREE.Mesh(geos.caliper, caliperMat);
   caliper.position.set(sideSign * 0.065, 0.09, -0.15);
   pivot.add(caliper);
 
@@ -343,11 +335,41 @@ export function buildCyberCar(
   underGlow.position.y = 0.045;
   root.add(underGlow);
 
-  // 4 Detailed 5-Twin-Spoke Alloy Wheels!
-  const fl = buildAlloyWheel(true, tireMat, alloyMat, darkRimMat, caliperMat, cyanMat);
-  const fr = buildAlloyWheel(false, tireMat, alloyMat, darkRimMat, caliperMat, cyanMat);
-  const rl = buildAlloyWheel(true, tireMat, alloyMat, darkRimMat, caliperMat, cyanMat);
-  const rr = buildAlloyWheel(false, tireMat, alloyMat, darkRimMat, caliperMat, cyanMat);
+  // Shared wheel geometries & rotor material (1 allocation for all 4 wheels!)
+  const wheelGeos: SharedWheelGeos = {
+    tire: new THREE.CylinderGeometry(0.39, 0.39, 0.32, 24).rotateZ(Math.PI / 2) as THREE.CylinderGeometry,
+    lip: new THREE.TorusGeometry(0.28, 0.025, 8, 24).rotateY(Math.PI / 2) as THREE.TorusGeometry,
+    barrel: new THREE.CylinderGeometry(0.275, 0.275, 0.27, 20).rotateZ(Math.PI / 2) as THREE.CylinderGeometry,
+    rotor: new THREE.CylinderGeometry(0.2, 0.2, 0.05, 18).rotateZ(Math.PI / 2) as THREE.CylinderGeometry,
+    spoke: new THREE.BoxGeometry(0.032, 0.24, 0.028),
+    hub: new THREE.CylinderGeometry(0.068, 0.075, 0.06, 12).rotateZ(Math.PI / 2) as THREE.CylinderGeometry,
+    caliper: new THREE.BoxGeometry(0.11, 0.18, 0.11),
+    rotorMat: new THREE.MeshStandardMaterial({ color: '#8896a8', roughness: 0.35, metalness: 0.9 }),
+  };
+
+  // Dual subtle forward volumetric headlight cones casting glow into the night rain!
+  const beamConeGeo = new THREE.ConeGeometry(1.5, 10.5, 12, 1, true);
+  beamConeGeo.rotateX(-Math.PI / 2);
+  beamConeGeo.translate(0, 0, -5.25);
+  const beamConeMat = new THREE.MeshBasicMaterial({
+    color: '#c8ecff',
+    transparent: true,
+    opacity: 0.055,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+  });
+  for (const sx of [-0.68, 0.68]) {
+    const bc = new THREE.Mesh(beamConeGeo, beamConeMat);
+    bc.position.set(sx, 0.44, -2.1);
+    bodyTilt.add(bc);
+  }
+
+  // 4 Detailed 5-Twin-Spoke Alloy Wheels (shared geometries + instanced spokes!)
+  const fl = buildAlloyWheel(true, wheelGeos, tireMat, alloyMat, darkRimMat, caliperMat, cyanMat);
+  const fr = buildAlloyWheel(false, wheelGeos, tireMat, alloyMat, darkRimMat, caliperMat, cyanMat);
+  const rl = buildAlloyWheel(true, wheelGeos, tireMat, alloyMat, darkRimMat, caliperMat, cyanMat);
+  const rr = buildAlloyWheel(false, wheelGeos, tireMat, alloyMat, darkRimMat, caliperMat, cyanMat);
 
   fl.pivot.position.set(-1.04, 0.39, -1.34);
   fr.pivot.position.set(1.04, 0.39, -1.34);

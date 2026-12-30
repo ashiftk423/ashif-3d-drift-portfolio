@@ -24,10 +24,30 @@ export class RunnerAudio {
 
   private enabled = false;
   private initialized = false;
+  private volume = 0.34;
   private lastBeepTime = 0;
+  private suspendedByTab = false;
 
   public get isEnabled(): boolean {
     return this.enabled;
+  }
+
+  public get masterVolume(): number {
+    return this.volume;
+  }
+
+  public setVolume(level: number): void {
+    this.volume = Math.max(0, Math.min(1, level));
+    if (this.ctx && this.masterGain && this.enabled && !this.suspendedByTab) {
+      this.masterGain.gain.setTargetAtTime(this.volume, this.ctx.currentTime, 0.06);
+    }
+  }
+
+  public setTabHidden(hidden: boolean): void {
+    this.suspendedByTab = hidden;
+    if (!this.ctx || !this.masterGain) return;
+    const target = hidden || !this.enabled ? 0 : this.volume;
+    this.masterGain.gain.setTargetAtTime(target, this.ctx.currentTime, 0.08);
   }
 
   public unlock(): void {
@@ -43,7 +63,7 @@ export class RunnerAudio {
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       this.ctx = new AudioCtx();
       this.masterGain = this.ctx.createGain();
-      this.masterGain.gain.value = 0.34;
+      this.masterGain.gain.value = this.volume;
       this.masterGain.connect(this.ctx.destination);
 
       this.buildNoiseBuffers();
@@ -63,7 +83,11 @@ export class RunnerAudio {
     }
     this.enabled = !this.enabled;
     if (this.ctx && this.masterGain) {
-      this.masterGain.gain.setTargetAtTime(this.enabled ? 0.34 : 0, this.ctx.currentTime, 0.08);
+      this.masterGain.gain.setTargetAtTime(
+        this.enabled && !this.suspendedByTab ? this.volume : 0,
+        this.ctx.currentTime,
+        0.08
+      );
     }
     return this.enabled;
   }
@@ -324,5 +348,14 @@ export class RunnerAudio {
       osc.start(now + i * 0.06);
       osc.stop(now + i * 0.06 + 0.56);
     });
+  }
+
+  public dispose(): void {
+    if (this.ctx) {
+      void this.ctx.close().catch(() => {});
+      this.ctx = null;
+    }
+    this.initialized = false;
+    this.enabled = false;
   }
 }

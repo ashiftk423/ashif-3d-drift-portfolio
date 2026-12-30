@@ -293,11 +293,12 @@ export const COLOR_GRADE_PRESETS: Record<ColorGradePreset, GradeParams> = {
  * - Live expanding concentric raindrop ripples across the wet surface!
  * - Zero UV seams, runs in 1 single draw call along the entire curved highway!
  */
-export function createRainWaterOverlayMaterial(strength = 0.55): THREE.ShaderMaterial {
+export function createRainWaterOverlayMaterial(strength = 0.55, detail = 1.0): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
     uniforms: {
       uTime: { value: 0 },
       uStrength: { value: strength },
+      uDetail: { value: detail }, // 1.0 = full dual-octave ripples, 0.0 = lightweight mobile mode
     },
     vertexShader: /* glsl */ `
       varying vec3 vWorldPos;
@@ -310,6 +311,7 @@ export function createRainWaterOverlayMaterial(strength = 0.55): THREE.ShaderMat
     fragmentShader: /* glsl */ `
       uniform float uTime;
       uniform float uStrength;
+      uniform float uDetail;
       varying vec3 vWorldPos;
 
       float hash21(vec2 p) {
@@ -335,31 +337,36 @@ export function createRainWaterOverlayMaterial(strength = 0.55): THREE.ShaderMat
         float rnd = hash21(id);
         float phase = fract(t * 0.95 + rnd * 6.2831);
         float dist = length(gv);
-        float ring = smoothstep(0.032, 0.0, abs(dist - phase * 0.42)) * (1.0 - phase);
-        return ring;
+        return smoothstep(0.03, 0.0, abs(dist - phase * 0.42)) * (1.0 - phase);
       }
 
       void main() {
         vec2 wp = vWorldPos.xz;
-        // Organic rain puddle distribution across the highway
-        float n = noise(wp * 0.085) * 0.65 + noise(wp * 0.22 + 4.2) * 0.35;
-        float puddle = smoothstep(0.44, 0.72, n);
+        float n = noise(wp * 0.085);
+        if (uDetail > 0.5) {
+          n = n * 0.65 + noise(wp * 0.22 + 4.2) * 0.35;
+        }
+        float puddle = smoothstep(0.45, 0.72, n);
 
-        // Subtle realistic raindrop micro-ripples
-        float r1 = rippleCell(wp * 0.75, uTime);
-        float r2 = rippleCell(wp * 1.15 + vec2(17.3, 9.1), uTime * 1.18);
-        float ripples = (r1 + r2) * (0.28 + 0.72 * puddle);
+        float ripples = 0.0;
+        if (uDetail > 0.2) {
+          ripples = rippleCell(wp * 0.78, uTime);
+          if (uDetail > 0.65) {
+            ripples += rippleCell(wp * 1.18 + vec2(17.3, 9.1), uTime * 1.18) * 0.8;
+          }
+          ripples *= (0.28 + 0.72 * puddle);
+        }
 
-        // Grazing-angle Fresnel sky/neon reflection glint on puddles
+        // Grazing-angle Fresnel neon glint on standing puddles
         vec3 viewDir = normalize(cameraPosition - vWorldPos);
         float fresnel = pow(1.0 - max(dot(viewDir, vec3(0.0, 1.0, 0.0)), 0.0), 3.4);
 
-        // Subtle dual cyan/magenta neon city sheen inside water puddles
-        float neonMix = 0.5 + 0.5 * sin(wp.x * 0.03 + wp.y * 0.025);
-        vec3 reflTint = mix(vec3(0.05, 0.48, 0.78), vec3(0.78, 0.14, 0.46), neonMix);
-        vec3 waterCol = reflTint * (0.22 + 0.72 * fresnel) + vec3(0.72, 0.9, 1.0) * ripples * 0.58;
+        // Realistic cyan/magenta/indigo wet city reflection tint
+        float neonMix = 0.5 + 0.5 * sin(wp.x * 0.028 + wp.y * 0.022);
+        vec3 reflTint = mix(vec3(0.06, 0.46, 0.76), vec3(0.72, 0.14, 0.46), neonMix);
+        vec3 waterCol = reflTint * (0.20 + 0.76 * fresnel) + vec3(0.74, 0.9, 1.0) * ripples * 0.54;
 
-        float alpha = clamp((puddle * (0.14 + 0.34 * fresnel) + ripples * 0.18) * uStrength, 0.0, 0.52);
+        float alpha = clamp((puddle * (0.13 + 0.34 * fresnel) + ripples * 0.16) * uStrength, 0.0, 0.5);
         gl_FragColor = vec4(waterCol, alpha);
       }
     `,

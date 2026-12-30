@@ -6,6 +6,7 @@ import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
 import type { CheckpointMeta, PortfolioData, VehicleType } from '../data/types';
 import { RunnerAudio } from './audio';
+import { DevPerfMonitor } from './perfMonitor';
 import {
   COLOR_GRADE_PRESETS,
   ColorGradeShader,
@@ -26,7 +27,8 @@ import {
 import { buildCyberCar, buildReconDrone, type VehicleRig } from './vehicles';
 
 export type GameMode = 'title' | 'running' | 'reading' | 'portfolio' | 'paused' | 'gameover';
-export type QualityPreset = 'high' | 'balanced' | 'performance';
+export type QualityPreset = 'auto' | 'high' | 'balanced' | 'performance';
+export type ResolvedQuality = 'high' | 'balanced' | 'performance';
 export type CameraPreset = 'chase' | 'drift' | 'showroom';
 
 export interface ActiveBillboardBanner {
@@ -70,8 +72,10 @@ export interface HudSnapshot {
   gyroEnabled: boolean;
   gyroSupported: boolean;
   audioEnabled: boolean;
+  volume: number;
   rainEnabled: boolean;
   quality: QualityPreset;
+  resolvedQuality: ResolvedQuality;
   colorGrade: ColorGradePreset;
 }
 
@@ -156,11 +160,38 @@ export class RunnerController {
   public minimapBillboards: Array<{ x: number; z: number; accent: string; code: string; id: string }> = [];
 
   private mode: GameMode = 'title';
-  private quality: QualityPreset = 'balanced';
+  private quality: QualityPreset = 'auto';
+  private resolvedQuality: ResolvedQuality = 'balanced';
   private colorGrade: ColorGradePreset = 'neo-noir';
   private cameraPreset: CameraPreset = 'chase';
   private rainEnabled = true;
   private vehicleType: VehicleType = 'car';
+
+  private perfMonitor!: DevPerfMonitor;
+  private moonLight!: THREE.DirectionalLight;
+  private envTex: THREE.Texture | null = null;
+  private tabHidden = false;
+  private physicsAccum = 0;
+  private readonly FIXED_DT = 1 / 60;
+
+  // Adaptive quality frame-time governor with hysteresis (never oscillates!)
+  private frameTimeSum = 0;
+  private frameTimeCount = 0;
+  private lowPerfStreak = 0;
+  private highPerfStreak = 0;
+  private qualityCooldown = 4.0;
+
+  // Reusable zero-allocation scratch objects for animation loop!
+  private readonly _v1 = new THREE.Vector3();
+  private readonly _v2 = new THREE.Vector3();
+  private readonly _v3 = new THREE.Vector3();
+  private readonly _v4 = new THREE.Vector3();
+  private readonly _dummy = new THREE.Object3D();
+
+  // Gyro calibration + smoothing state
+  private gyroBaseline = 0;
+  private gyroRawLast = 0;
+  private gyroCalibrated = false;
 
   private carRig!: VehicleRig;
   private droneRig!: VehicleRig;
@@ -242,6 +273,8 @@ export class RunnerController {
   private onResizeBound: () => void;
   private onKeyDownBound: (e: KeyboardEvent) => void;
   private onKeyUpBound: (e: KeyboardEvent) => void;
+  private onVisibilityBound: () => void;
+  private onTouchMoveBound: (e: TouchEvent) => void;
 
   constructor(container: HTMLElement, data: PortfolioData, callbacks: Callbacks) {
     this.container = container;
@@ -269,6 +302,7 @@ export class RunnerController {
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.15;
+    this.renderer.info.autoReset = false; // report full scene + post-FX calls accurately!
     container.appendChild(this.renderer.domElement);
 
     this.composer = new EffectComposer(this.renderer);
@@ -281,21 +315,58 @@ export class RunnerController {
 
     this.buildTrackSpline();
     this.buildWorld();
+    this.perfMonitor = new DevPerfMonitor(this.renderer);
     this.setColorGrade('neo-noir');
-    this.applyQuality('balanced');
+    this.resolvedQuality = this.detectInitialQuality();
+    this.applyResolvedQuality(this.resolvedQuality);
     this.placeAtStart();
 
     this.onResizeBound = () => this.handleResize();
     this.onKeyDownBound = (e) => this.handleKeyDown(e);
     this.onKeyUpBound = (e) => this.keys.delete(e.code);
     this.onOrientationBound = (e) => this.handleDeviceOrientation(e);
+    this.onVisibilityBound = () => this.handleVisibilityChange();
+    this.onTouchMoveBound = (e) => {
+      if (this.mode === 'running') e.preventDefault();
+    };
     window.addEventListener('resize', this.onResizeBound);
     window.addEventListener('keydown', this.onKeyDownBound);
     window.addEventListener('keyup', this.onKeyUpBound);
     window.addEventListener('deviceorientation', this.onOrientationBound);
+    document.addEventListener('visibilitychange', this.onVisibilityBound);
+    document.addEventListener('touchmove', this.onTouchMoveBound, { passive: false });
 
     this.emitHud();
     this.animate();
+  }
+
+  private detectInitialQuality(): ResolvedQuality {
+    const pixels = window.innerWidth * window.innerHeight * Math.min(window.devicePixelRatio || 1, 2);
+    const coarse = window.matchMedia('(pointer: coarse)').matches;
+    let rendererHint = '';
+    try {
+      const gl = this.renderer.getContext();
+      const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+      rendererHint = dbg ? String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL)).toLowerCase() : '';
+    } catch {
+      rendererHint = '';
+    }
+    const isSoftware = /swiftshader|llvmpipe|software/.test(rendererHint);
+    const isDedicated = /nvidia|geforce|rtx|gtx|radeon rx|apple m[2-9]|apple m1 pro|apple m1 max/.test(rendererHint);
+    if (isSoftware) return 'performance';
+    if (isDedicated && !coarse) return 'high';
+    if (coarse || pixels > 2600000) return 'balanced';
+    return 'balanced';
+  }
+
+  private handleVisibilityChange(): void {
+    this.tabHidden = document.hidden;
+    this.audio.setTabHidden(this.tabHidden);
+    if (!this.tabHidden) {
+      // Clear accumulated clock delta so returning never spikes physics!
+      this.clock.getDelta();
+      this.physicsAccum = 0;
+    }
   }
 
   private buildTrackSpline(): void {
@@ -419,24 +490,27 @@ export class RunnerController {
     );
     const pmrem = new THREE.PMREMGenerator(this.renderer);
     pmrem.compileEquirectangularShader();
-    this.scene.environment = pmrem.fromEquirectangular(skyTex).texture;
+    this.envTex = pmrem.fromEquirectangular(skyTex).texture;
+    this.scene.environment = this.envTex;
     this.scene.environmentIntensity = 0.85;
     pmrem.dispose();
 
     this.scene.add(new THREE.HemisphereLight('#5c86cf', '#1d0d2c', 0.72));
-    const moon = new THREE.DirectionalLight('#a8d8ff', 1.35);
-    moon.position.set(80, 120, 60);
-    moon.castShadow = true;
-    moon.shadow.mapSize.set(2048, 2048);
-    moon.shadow.camera.near = 10;
-    moon.shadow.camera.far = 380;
-    const sc = 210;
-    moon.shadow.camera.left = -sc;
-    moon.shadow.camera.right = sc;
-    moon.shadow.camera.top = sc;
-    moon.shadow.camera.bottom = -sc;
-    moon.shadow.bias = -0.0005;
-    this.scene.add(moon);
+    // Tight dynamic shadow frustum follows the car -> 9x sharper shadows at lower GPU cost!
+    this.moonLight = new THREE.DirectionalLight('#a8d8ff', 1.4);
+    this.moonLight.position.set(18, 34, 16);
+    this.moonLight.castShadow = true;
+    this.moonLight.shadow.mapSize.set(1024, 1024);
+    this.moonLight.shadow.camera.near = 4;
+    this.moonLight.shadow.camera.far = 96;
+    const sc = 24;
+    this.moonLight.shadow.camera.left = -sc;
+    this.moonLight.shadow.camera.right = sc;
+    this.moonLight.shadow.camera.top = sc;
+    this.moonLight.shadow.camera.bottom = -sc;
+    this.moonLight.shadow.bias = -0.0004;
+    this.scene.add(this.moonLight);
+    this.scene.add(this.moonLight.target);
 
     const rim = new THREE.DirectionalLight('#ff2e93', 0.65);
     rim.position.set(-140, 45, -160);
@@ -463,9 +537,9 @@ export class RunnerController {
       roughness: 0.72,
       metalness: 0.42,
       envMapIntensity: 1.5,
-      side: THREE.DoubleSide,
+      side: THREE.FrontSide,
     });
-    // Solid wet asphalt highway surface
+    // Solid wet asphalt highway surface (FrontSide — correct CCW +Y normals!)
     this.scene.add(this.buildCurvedRoadMesh(ROAD_HALF_W + 0.6, roadMat, 0, 3.0, 195));
 
     // Thick dark concrete bridge underside slab so highway NEVER looks paper-thin or floating
@@ -473,7 +547,7 @@ export class RunnerController {
       color: '#121822',
       roughness: 0.85,
       metalness: 0.25,
-      side: THREE.DoubleSide,
+      side: THREE.BackSide,
     });
     this.scene.add(this.buildCurvedRoadMesh(ROAD_HALF_W + 0.7, deckUnderMat, -1.15, 1, 60));
 
@@ -727,6 +801,9 @@ export class RunnerController {
     const buckets: THREE.Matrix4[][] = [[], [], [], []];
     const spires: THREE.Matrix4[] = [];
     const beacons: THREE.Matrix4[] = [];
+    const crowns: THREE.Matrix4[] = [];
+    const crownColors: THREE.Color[] = [];
+    const crownPalette = ['#00f0ff', '#ff2e93', '#ffb800', '#9d4edd'];
 
     for (let i = 0; i < 205; i++) {
       const x = (rand() - 0.5) * 760 - 70;
@@ -752,6 +829,16 @@ export class RunnerController {
       dummy.scale.set(w, h, d);
       dummy.updateMatrix();
       buckets[i % 4].push(dummy.matrix.clone());
+
+      // Subtle glowing rooftop crown rim band for richer cyberpunk skyline silhouettes!
+      if (h > 84 && i % 3 === 0) {
+        dummy.position.set(x, topY - 1.2, z);
+        dummy.scale.set(w + 0.5, 0.85, d + 0.5);
+        dummy.updateMatrix();
+        crowns.push(dummy.matrix.clone());
+        crownColors.push(new THREE.Color(crownPalette[i % crownPalette.length]).multiplyScalar(1.8));
+      }
+
       if (h > 105) {
         const sh = 14 + rand() * 22;
         dummy.position.set(x, topY + sh / 2, z);
@@ -772,6 +859,18 @@ export class RunnerController {
       mats.forEach((m, k) => inst.setMatrixAt(k, m));
       this.scene.add(inst);
     });
+    if (crowns.length) {
+      const cInst = new THREE.InstancedMesh(
+        unitBox,
+        new THREE.MeshBasicMaterial({ color: '#ffffff', toneMapped: false }),
+        crowns.length
+      );
+      crowns.forEach((m, k) => {
+        cInst.setMatrixAt(k, m);
+        cInst.setColorAt(k, crownColors[k]);
+      });
+      this.scene.add(cInst);
+    }
     if (spires.length) {
       const sInst = new THREE.InstancedMesh(unitBox, darkMetalMat, spires.length);
       spires.forEach((m, k) => sInst.setMatrixAt(k, m));
@@ -968,12 +1067,11 @@ export class RunnerController {
   }
 
   private stampSkidMark(worldPos: THREE.Vector3, yaw: number): void {
-    const d = new THREE.Object3D();
-    d.position.set(worldPos.x, 0.032, worldPos.z);
-    d.rotation.set(0, yaw, 0);
-    d.scale.set(1, 1, 1);
-    d.updateMatrix();
-    this.skidInst.setMatrixAt(this.skidCursor % this.skidMax, d.matrix);
+    this._dummy.position.set(worldPos.x, 0.032, worldPos.z);
+    this._dummy.rotation.set(0, yaw, 0);
+    this._dummy.scale.set(1, 1, 1);
+    this._dummy.updateMatrix();
+    this.skidInst.setMatrixAt(this.skidCursor % this.skidMax, this._dummy.matrix);
     this.skidInst.instanceMatrix.needsUpdate = true;
     this.skidCursor++;
   }
@@ -987,6 +1085,9 @@ export class RunnerController {
   public goHome(): void {
     this.audio.unlock();
     this.mode = 'title';
+    if (window.location.hash) {
+      window.history.replaceState(null, '', window.location.pathname + window.location.search);
+    }
     this.emitHud();
   }
 
@@ -1014,6 +1115,7 @@ export class RunnerController {
         if (res !== 'granted') return false;
       }
       this.gyroEnabled = true;
+      this.gyroCalibrated = false; // auto-captures comfortable holding angle on first reading
       this.emitHud();
       return true;
     } catch {
@@ -1021,23 +1123,37 @@ export class RunnerController {
     }
   }
 
+  public recalibrateGyro(): void {
+    this.gyroBaseline = this.gyroRawLast;
+    this.gyroCalibrated = true;
+    this.gyroSteer = 0;
+  }
+
   private handleDeviceOrientation(e: DeviceOrientationEvent): void {
     if (!this.gyroEnabled) return;
-    // In landscape phone orientation, beta (front/back tilt) steers left/right!
-    const angle = (screen.orientation?.angle ?? (window as unknown as { orientation?: number }).orientation ?? 0);
+    const angle =
+      screen.orientation?.angle ??
+      (window as unknown as { orientation?: number }).orientation ??
+      0;
     let rawTilt = 0;
-    if (angle === 90) rawTilt = (e.beta ?? 0);
+    if (angle === 90) rawTilt = e.beta ?? 0;
     else if (angle === -90 || angle === 270) rawTilt = -(e.beta ?? 0);
-    else rawTilt = (e.gamma ?? 0); // portrait fallback
+    else rawTilt = e.gamma ?? 0;
 
-    // Small deadzone so straight driving stays rock steady
-    const dead = 3.5;
-    if (Math.abs(rawTilt) < dead) {
-      this.gyroSteer = 0;
-    } else {
-      const normalized = (rawTilt - Math.sign(rawTilt) * dead) / 22;
-      this.gyroSteer = THREE.MathUtils.clamp(normalized, -1, 1);
+    this.gyroRawLast = rawTilt;
+    if (!this.gyroCalibrated) {
+      this.gyroBaseline = rawTilt;
+      this.gyroCalibrated = true;
     }
+
+    const rel = rawTilt - this.gyroBaseline;
+    const dead = 3.2;
+    let target = 0;
+    if (Math.abs(rel) >= dead) {
+      target = THREE.MathUtils.clamp((rel - Math.sign(rel) * dead) / 22, -1, 1);
+    }
+    // Exponential low-pass smoothing eliminates handheld micro-jitter
+    this.gyroSteer += (target - this.gyroSteer) * 0.25;
   }
 
   public tryLockLandscape(): void {
@@ -1110,10 +1226,12 @@ export class RunnerController {
     this.emitHud();
   }
   public toggleAudio(): void { this.audio.toggle(); this.emitHud(); }
+  public setVolume(level: number): void { this.audio.setVolume(level); this.emitHud(); }
   public toggleRain(): void {
     this.rainEnabled = !this.rainEnabled;
     this.rainLines.visible = this.rainEnabled;
-    this.waterMats.forEach((m) => (m.uniforms.uStrength.value = this.rainEnabled ? 0.72 : 0.08));
+    const activeStrength = this.resolvedQuality === 'performance' ? 0.42 : 0.72;
+    this.waterMats.forEach((m) => (m.uniforms.uStrength.value = this.rainEnabled ? activeStrength : 0.08));
     this.emitHud();
   }
 
@@ -1133,20 +1251,60 @@ export class RunnerController {
 
   public applyQuality(q: QualityPreset): void {
     this.quality = q;
-    if (q === 'high') {
-      this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.65));
-      this.bloomPass.strength = 0.42;
-      this.bloomPass.enabled = true;
-    } else if (q === 'balanced') {
-      this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.25));
-      this.bloomPass.strength = 0.32;
-      this.bloomPass.enabled = true;
+    this.lowPerfStreak = 0;
+    this.highPerfStreak = 0;
+    this.qualityCooldown = 5.0;
+    if (q === 'auto') {
+      this.applyResolvedQuality(this.detectInitialQuality());
     } else {
-      this.renderer.setPixelRatio(1.0);
+      this.applyResolvedQuality(q);
+    }
+    this.emitHud();
+  }
+
+  private applyResolvedQuality(q: ResolvedQuality): void {
+    this.resolvedQuality = q;
+    const dpr = window.devicePixelRatio || 1;
+    if (q === 'high') {
+      this.renderer.setPixelRatio(Math.min(dpr, 1.5));
+      this.bloomPass.strength = 0.4;
+      this.bloomPass.enabled = true;
+      this.colorGradePass.enabled = true;
+      this.moonLight.castShadow = true;
+      this.moonLight.shadow.mapSize.set(2048, 2048);
+      this.moonLight.shadow.map?.dispose();
+      this.moonLight.shadow.map = null;
+      this.rainGeo.setDrawRange(0, 4000);
+      this.waterMats.forEach((m, idx) => {
+        m.uniforms.uDetail.value = idx === 0 ? 1.0 : 0.45;
+        m.uniforms.uStrength.value = this.rainEnabled ? 0.72 : 0.08;
+      });
+    } else if (q === 'balanced') {
+      this.renderer.setPixelRatio(Math.min(dpr, 1.05));
+      this.bloomPass.strength = 0.3;
+      this.bloomPass.enabled = true;
+      this.colorGradePass.enabled = true;
+      this.moonLight.castShadow = true;
+      this.moonLight.shadow.mapSize.set(1024, 1024);
+      this.moonLight.shadow.map?.dispose();
+      this.moonLight.shadow.map = null;
+      this.rainGeo.setDrawRange(0, 2800);
+      this.waterMats.forEach((m, idx) => {
+        m.uniforms.uDetail.value = idx === 0 ? 0.55 : 0.0;
+        m.uniforms.uStrength.value = this.rainEnabled ? 0.62 : 0.08;
+      });
+    } else {
+      this.renderer.setPixelRatio(Math.min(dpr, 0.95));
       this.bloomPass.enabled = false;
+      this.colorGradePass.enabled = true;
+      this.moonLight.castShadow = false;
+      this.rainGeo.setDrawRange(0, 1400);
+      this.waterMats.forEach((m) => {
+        m.uniforms.uDetail.value = 0.0;
+        m.uniforms.uStrength.value = this.rainEnabled ? 0.42 : 0.05;
+      });
     }
     this.handleResize();
-    this.emitHud();
   }
 
   private handleResize(): void {
@@ -1160,6 +1318,11 @@ export class RunnerController {
   }
 
   private handleKeyDown(e: KeyboardEvent): void {
+    if (e.code === 'F3') {
+      e.preventDefault();
+      this.perfMonitor.toggle();
+      return;
+    }
     this.keys.add(e.code);
     if (e.code === 'KeyM') { this.toggleAudio(); return; }
     if (e.code === 'KeyC') { this.toggleVehicle(); return; }
@@ -1211,9 +1374,10 @@ export class RunnerController {
   }
 
   private emitHud(): void {
+    document.body.classList.toggle('driving-active', this.mode === 'running');
     const isBoosting =
       this.mode === 'running' &&
-      (this.keys.has('ShiftLeft') || this.keys.has('ShiftRight')) &&
+      (this.keys.has('ShiftLeft') || this.keys.has('ShiftRight') || this.touchControls.nitro) &&
       this.nitro > 4;
     const { gear, rpmPct } = this.computeGear();
     this.callbacks.onHudUpdate({
@@ -1246,8 +1410,10 @@ export class RunnerController {
       gyroEnabled: this.gyroEnabled,
       gyroSupported: this.gyroSupported,
       audioEnabled: this.audio.isEnabled,
+      volume: this.audio.masterVolume,
       rainEnabled: this.rainEnabled,
       quality: this.quality,
+      resolvedQuality: this.resolvedQuality,
       colorGrade: this.colorGrade,
     });
   }
@@ -1262,8 +1428,115 @@ export class RunnerController {
     this.emitHud();
   }
 
+  private stepPhysics(stepDt: number, throttle: boolean, brakeOrRev: boolean, handbrake: boolean, steerInput: number, boosting: boolean): { wantSlowMo: boolean; vF: number; vL: number; absSlip: number; nfX: number; nfZ: number; nrX: number; nrZ: number } {
+    this.steerAngle = THREE.MathUtils.lerp(this.steerAngle, steerInput, Math.min(1, stepDt * 10));
+
+    const fwdX = -Math.sin(this.heading);
+    const fwdZ = -Math.cos(this.heading);
+    const rightX = Math.cos(this.heading);
+    const rightZ = -Math.sin(this.heading);
+
+    let vF = this.vel.x * fwdX + this.vel.z * fwdZ;
+    let vL = this.vel.x * rightX + this.vel.z * rightZ;
+
+    this.isBraking = false;
+    this.isReversing = false;
+
+    if (throttle) vF += ENGINE_ACCEL * stepDt;
+    if (boosting) {
+      vF += NITRO_ACCEL * stepDt;
+      this.nitro = Math.max(0, this.nitro - stepDt * 26);
+    } else {
+      this.nitro = Math.min(100, this.nitro + stepDt * (this.isDrifting ? 22 : 5));
+    }
+
+    if (brakeOrRev) {
+      if (vF > 1.2) {
+        vF = Math.max(0, vF - BRAKE_DECEL * stepDt);
+        this.isBraking = true;
+      } else {
+        vF = Math.max(-MAX_REV_SPEED, vF - REV_ACCEL * stepDt);
+        this.isReversing = true;
+      }
+    }
+
+    if (handbrake) {
+      this.isBraking = true;
+      vF *= Math.pow(0.28, stepDt);
+    }
+
+    if (!throttle && !boosting && !brakeOrRev) {
+      const rolling = Math.abs(vF) < 2.2 ? 9.5 : 5.2;
+      if (Math.abs(vF) <= rolling * stepDt) vF = 0;
+      else vF -= Math.sign(vF) * rolling * stepDt;
+    }
+
+    const maxCap = boosting ? NITRO_MAX_SPEED : MAX_FWD_SPEED;
+    vF = THREE.MathUtils.clamp(vF, -MAX_REV_SPEED, maxCap);
+
+    const speedFactor = THREE.MathUtils.clamp(Math.abs(vF) / 7.5, 0, 1);
+    const steerDir = vF >= -0.1 ? 1 : -1;
+    const yawRateMax = handbrake ? 2.85 : 2.15;
+    const highSpeedDamp = 1.0 - THREE.MathUtils.clamp((Math.abs(vF) - 34) / 85, 0, 0.35);
+    this.heading += -this.steerAngle * yawRateMax * highSpeedDamp * speedFactor * steerDir * stepDt;
+
+    const absSlip = Math.abs(vL);
+    const highSpeedCorner = Math.abs(vF) > 22 && Math.abs(this.steerAngle) > 0.55;
+    const wetFactor = this.rainEnabled ? 0.78 : 1.0;
+    const lateralGrip = (handbrake ? 1.45 : highSpeedCorner ? 2.9 : 7.8) * wetFactor;
+    vL *= Math.exp(-lateralGrip * stepDt);
+
+    this.isDrifting = absSlip > 3.2 && Math.abs(vF) > 9;
+    if (this.isDrifting) {
+      const gain = absSlip * stepDt * 8.5;
+      this.driftPoints += gain;
+      this.score += gain * 1.25;
+    }
+
+    const nearBillboard = this.activeBillboard !== null;
+    const wantSlowMo = this.isDrifting && nearBillboard && Math.abs(vF) > 18;
+    this.timeScale = THREE.MathUtils.lerp(this.timeScale, wantSlowMo ? 0.52 : 1.0, stepDt * 6);
+    const physDt = stepDt * this.timeScale;
+
+    const nfX = -Math.sin(this.heading);
+    const nfZ = -Math.cos(this.heading);
+    const nrX = Math.cos(this.heading);
+    const nrZ = -Math.sin(this.heading);
+    this.vel.set(nfX * vF + nrX * vL, 0, nfZ * vF + nrZ * vL);
+    this.vForward = vF;
+
+    this.pos.addScaledVector(this.vel, physDt);
+    this.totalDist += Math.hypot(this.vel.x, this.vel.z) * physDt;
+    if (vF > 2) this.score += vF * physDt * 0.35;
+
+    const closest = this.findClosestTrackSample(this.pos);
+    const maxLat = ROAD_HALF_W - CAR_HALF_W;
+    if (Math.abs(closest.signedLat) > maxLat) {
+      const sign = Math.sign(closest.signedLat);
+      const pushIn = closest.signedLat - sign * maxLat;
+      this.pos.x -= closest.sample.right.x * pushIn;
+      this.pos.z -= closest.sample.right.z * pushIn;
+
+      const vn = this.vel.x * closest.sample.right.x + this.vel.z * closest.sample.right.z;
+      if (vn * sign > 0) {
+        this.vel.x -= closest.sample.right.x * vn * 1.25;
+        this.vel.z -= closest.sample.right.z * vn * 1.25;
+        this.vel.multiplyScalar(0.86);
+        if (Math.abs(vn) > 10) {
+          this.shakeTimer = 0.24;
+          this._v1.set(this.pos.x, 0.5, this.pos.z);
+          this.spawnSmoke(this._v1, true);
+        }
+      }
+    }
+
+    return { wantSlowMo, vF, vL, absSlip, nfX, nfZ, nrX, nrZ };
+  }
+
   private animate(): void {
     this.rafId = requestAnimationFrame(() => this.animate());
+    if (this.tabHidden) return; // pause GPU work completely while tab is backgrounded!
+
     const rawDt = Math.min(this.clock.getDelta(), 0.05);
     this.elapsed += rawDt;
 
@@ -1298,180 +1571,72 @@ export class RunnerController {
       this.nitro > 4;
 
     if (this.mode === 'running') {
-      // Smooth front wheel steering angle (-1..+1)
-      this.steerAngle = THREE.MathUtils.lerp(this.steerAngle, steerInput, Math.min(1, rawDt * 10));
-
-      // Compute car's local forward & right axes from true world heading!
-      const fwdX = -Math.sin(this.heading);
-      const fwdZ = -Math.cos(this.heading);
-      const rightX = Math.cos(this.heading);
-      const rightZ = -Math.sin(this.heading);
-
-      // Project world velocity into car-local frame
-      let vF = this.vel.x * fwdX + this.vel.z * fwdZ;
-      let vL = this.vel.x * rightX + this.vel.z * rightZ;
-
-      this.isBraking = false;
-      this.isReversing = false;
-
-      // ---- 1. Real Longitudinal Forces (NO AUTO-CRUISE — stops when idle!) ----
-      if (throttle) {
-        vF += ENGINE_ACCEL * rawDt;
-      }
-      if (boosting) {
-        vF += NITRO_ACCEL * rawDt;
-        this.nitro = Math.max(0, this.nitro - rawDt * 26);
-      } else {
-        this.nitro = Math.min(100, this.nitro + rawDt * (this.isDrifting ? 22 : 5));
+      // Fixed-timestep physics accumulator (consistent drift feel across 30/60/120/144Hz!)
+      this.physicsAccum = Math.min(this.physicsAccum + rawDt, this.FIXED_DT * 3);
+      let state = {
+        wantSlowMo: false,
+        vF: this.vForward,
+        vL: 0,
+        absSlip: 0,
+        nfX: -Math.sin(this.heading),
+        nfZ: -Math.cos(this.heading),
+        nrX: Math.cos(this.heading),
+        nrZ: -Math.sin(this.heading),
+      };
+      while (this.physicsAccum >= this.FIXED_DT) {
+        state = this.stepPhysics(this.FIXED_DT, throttle, brakeOrRev, handbrake, steerInput, boosting);
+        this.physicsAccum -= this.FIXED_DT;
       }
 
-      if (brakeOrRev) {
-        if (vF > 1.2) {
-          // Strong forward BRAKES!
-          vF = Math.max(0, vF - BRAKE_DECEL * rawDt);
-          this.isBraking = true;
-        } else {
-          // REVERSE GEAR! Back up freely to read previous billboards!
-          vF = Math.max(-MAX_REV_SPEED, vF - REV_ACCEL * rawDt);
-          this.isReversing = true;
-        }
-      }
-
-      if (handbrake) {
-        this.isBraking = true;
-        vF *= Math.pow(0.28, rawDt); // strong rear lock braking
-      }
-
-      // Natural rolling resistance & air drag — car decelerates & STOPS when nothing pressed!
-      if (!throttle && !boosting && !brakeOrRev) {
-        const rolling = Math.abs(vF) < 2.2 ? 9.5 : 5.2;
-        if (Math.abs(vF) <= rolling * rawDt) {
-          vF = 0;
-        } else {
-          vF -= Math.sign(vF) * rolling * rawDt;
-        }
-      }
-
-      // Speed caps
-      const maxCap = boosting ? NITRO_MAX_SPEED : MAX_FWD_SPEED;
-      vF = THREE.MathUtils.clamp(vF, -MAX_REV_SPEED, maxCap);
-
-      // ---- 2. Real Steering & Reverse Kinematics ----
-      const speedFactor = THREE.MathUtils.clamp(Math.abs(vF) / 7.5, 0, 1);
-      const steerDir = vF >= -0.1 ? 1 : -1; // reverse steering mirrors realistically!
-      const yawRateMax = handbrake ? 2.85 : 2.15;
-      // Turn tighter at mid speed, slightly softer at extreme nitro
-      const highSpeedDamp = 1.0 - THREE.MathUtils.clamp((Math.abs(vF) - 34) / 85, 0, 0.35);
-      const yawDelta = -this.steerAngle * yawRateMax * highSpeedDamp * speedFactor * steerDir * rawDt;
-      this.heading += yawDelta;
-
-      // ---- 3. Real Lateral Tire Grip (wet rain reduces grip slightly for slicker drifts!) ----
-      const absSlip = Math.abs(vL);
-      const highSpeedCorner = Math.abs(vF) > 22 && Math.abs(this.steerAngle) > 0.55;
-      const wetFactor = this.rainEnabled ? 0.78 : 1.0; // wet road = realistic lower grip!
-      const lateralGrip = (handbrake ? 1.45 : highSpeedCorner ? 2.9 : 7.8) * wetFactor;
-      vL *= Math.exp(-lateralGrip * rawDt);
-
-      this.isDrifting = absSlip > 3.2 && Math.abs(vF) > 9;
-      if (this.isDrifting) {
-        const gain = absSlip * rawDt * 8.5;
-        this.driftPoints += gain;
-        this.score += gain * 1.25;
-      }
-
-      // Subtle bullet-time slow-mo ONLY when pulling a big drift right beside a billboard!
-      const nearBillboard = this.activeBillboard !== null;
-      const wantSlowMo = this.isDrifting && nearBillboard && Math.abs(vF) > 18;
-      this.timeScale = THREE.MathUtils.lerp(this.timeScale, wantSlowMo ? 0.52 : 1.0, rawDt * 6);
+      const { wantSlowMo, vF, vL, absSlip, nfX, nfZ, nrX, nrZ } = state;
       const physDt = rawDt * this.timeScale;
 
-      // Reconstruct world-space velocity from updated heading
-      const nfX = -Math.sin(this.heading);
-      const nfZ = -Math.cos(this.heading);
-      const nrX = Math.cos(this.heading);
-      const nrZ = -Math.sin(this.heading);
-      this.vel.set(nfX * vF + nrX * vL, 0, nfZ * vF + nrZ * vL);
-      this.vForward = vF;
-
-      // Integrate position
-      this.pos.addScaledVector(this.vel, physDt);
-      this.totalDist += Math.hypot(this.vel.x, this.vel.z) * physDt;
-      if (vF > 2) this.score += vF * physDt * 0.35;
-
-      // ---- 4. Sliding Guardrail Collision Containment ----
-      const closest = this.findClosestTrackSample(this.pos);
-      const maxLat = ROAD_HALF_W - CAR_HALF_W;
-      if (Math.abs(closest.signedLat) > maxLat) {
-        const sign = Math.sign(closest.signedLat);
-        const pushIn = closest.signedLat - sign * maxLat;
-        this.pos.x -= closest.sample.right.x * pushIn;
-        this.pos.z -= closest.sample.right.z * pushIn;
-
-        const vn = this.vel.x * closest.sample.right.x + this.vel.z * closest.sample.right.z;
-        if (vn * sign > 0) {
-          // Scrape & slide realistically along the steel guardrail!
-          this.vel.x -= closest.sample.right.x * vn * 1.25;
-          this.vel.z -= closest.sample.right.z * vn * 1.25;
-          this.vel.multiplyScalar(0.86);
-          if (Math.abs(vn) > 10) {
-            this.shakeTimer = 0.24;
-            this.spawnSmoke(this.pos.clone().add(new THREE.Vector3(0, 0.5, 0)), true);
-          }
-        }
-      }
-
-      // Sync 3D vehicle rig
+      // Sync 3D vehicle rig + keep tight dynamic shadow frustum centered on player!
       this.playerRoot.position.set(this.pos.x, this.jumpY, this.pos.z);
       this.playerRoot.rotation.set(0, this.heading, 0);
+      this.moonLight.position.set(this.pos.x + 18, 34, this.pos.z + 16);
+      this.moonLight.target.position.set(this.pos.x, 0, this.pos.z);
 
       const slipVisual = THREE.MathUtils.clamp(vL / 18, -0.55, 0.55);
-      this.activeRig.update(
-        this.elapsed,
-        physDt,
-        vF,
-        this.steerAngle,
-        slipVisual,
-        boosting,
-        this.isBraking,
-        false
-      );
+      this.activeRig.update(this.elapsed, physDt, vF, this.steerAngle, slipVisual, boosting, this.isBraking, false);
 
-      // Persistent wet tire skid marks, smoke & rain water roostertails!
+      // Zero-allocation skid marks, tire smoke & rain roostertails!
       const fastInRain = this.rainEnabled && Math.abs(vF) > 14 && this.vehicleType === 'car';
       if ((this.isDrifting || (this.isBraking && Math.abs(vF) > 10) || fastInRain) && this.vehicleType === 'car') {
         this.skidCooldown -= rawDt;
         if (this.skidCooldown <= 0) {
-          this.skidCooldown = this.isDrifting || this.isBraking ? 0.022 : 0.055;
-          const rl = this.carRig.rearLeftWheel.clone().applyMatrix4(this.playerRoot.matrixWorld);
-          const rr = this.carRig.rearRightWheel.clone().applyMatrix4(this.playerRoot.matrixWorld);
+          this.skidCooldown = this.isDrifting || this.isBraking ? 0.024 : 0.06;
+          this._v1.copy(this.carRig.rearLeftWheel).applyMatrix4(this.playerRoot.matrixWorld);
+          this._v2.copy(this.carRig.rearRightWheel).applyMatrix4(this.playerRoot.matrixWorld);
           const travelYaw = Math.atan2(-this.vel.x, -this.vel.z);
           if (this.isDrifting || (this.isBraking && Math.abs(vF) > 12)) {
-            this.stampSkidMark(rl, travelYaw);
-            this.stampSkidMark(rr, travelYaw);
+            this.stampSkidMark(this._v1, travelYaw);
+            this.stampSkidMark(this._v2, travelYaw);
           }
-          // Water spray / tire smoke kick-up!
-          this.spawnSmoke(rl, false);
-          this.spawnSmoke(rr, false);
-          if (absSlip > 6) this.spawnSmoke(Math.random() > 0.5 ? rl : rr, true);
+          this.spawnSmoke(this._v1, false);
+          this.spawnSmoke(this._v2, false);
+          if (absSlip > 6) this.spawnSmoke(Math.random() > 0.5 ? this._v1 : this._v2, true);
         }
       }
 
-      // ---- 5. Proximity Billboard Detection (Forward OR Reverse!) ----
+      // Proximity Billboard Detection (zero alloc)
       let foundBb: BillboardEntity | null = null;
-      let bestBbDist = 52;
+      let bestBbDistSq = 52 * 52;
       for (const bb of this.billboards) {
-        const d = this.pos.distanceTo(bb.roadPos);
-        if (d < bestBbDist) {
-          bestBbDist = d;
+        const dSq = this.pos.distanceToSquared(bb.roadPos);
+        if (dSq < bestBbDistSq) {
+          bestBbDistSq = dSq;
           foundBb = bb;
         }
       }
       if (foundBb) {
-        this.activeBillboard = {
-          meta: foundBb.meta,
-          bullets: foundBb.bullets,
-          accent: foundBb.meta.accent,
-        };
+        if (!this.activeBillboard || this.activeBillboard.meta.id !== foundBb.meta.id) {
+          this.activeBillboard = {
+            meta: foundBb.meta,
+            bullets: foundBb.bullets,
+            accent: foundBb.meta.accent,
+          };
+        }
         if (!foundBb.seen) {
           foundBb.seen = true;
           this.seenBillboards.add(foundBb.meta.index);
@@ -1482,11 +1647,11 @@ export class RunnerController {
         this.activeBillboard = null;
       }
 
-      // Orb Pickups
+      // Orb Pickups (distanceToSquared avoids sqrt!)
       for (const orb of this.orbs) {
         if (orb.collected) continue;
         orb.mesh.rotation.y += rawDt * 2.6;
-        if (this.pos.distanceTo(orb.pos) < 2.9) {
+        if (this.pos.distanceToSquared(orb.pos) < 8.4) {
           orb.collected = true;
           orb.mesh.visible = false;
           this.combo++;
@@ -1502,11 +1667,11 @@ export class RunnerController {
         }
       }
 
-      // Laser Barrier Obstacles -> damage shield -> GAME OVER!
+      // Laser Barrier Obstacles
       if (this.invulnTimer > 0) this.invulnTimer -= rawDt;
       for (const ob of this.obstacles) {
         if (ob.hit) continue;
-        if (this.pos.distanceTo(ob.pos) < 2.2) {
+        if (this.pos.distanceToSquared(ob.pos) < 4.84) {
           ob.hit = true;
           ob.mesh.visible = false;
           if (this.invulnTimer <= 0) {
@@ -1516,7 +1681,8 @@ export class RunnerController {
             this.invulnTimer = 1.4;
             this.shakeTimer = 0.36;
             this.audio.playHit();
-            for (let k = 0; k < 8; k++) this.spawnSmoke(this.pos.clone().add(new THREE.Vector3(0, 0.7, 0)), true);
+            this._v1.set(this.pos.x, 0.7, this.pos.z);
+            for (let k = 0; k < 8; k++) this.spawnSmoke(this._v1, true);
             this.callbacks.onAchievement({
               title: `SHIELD HIT (${this.shields}/${MAX_SHIELDS})`,
               subtitle: 'AVOID RED LASER BARRIERS',
@@ -1527,16 +1693,18 @@ export class RunnerController {
         }
       }
 
-      // ---- 6. Dynamic Camera Following Car Heading (Even in Reverse!) ----
+      // Smooth Dynamic Camera (zero allocations!)
       const targetFov = boosting ? 78 : wantSlowMo ? 58 : 65;
-      this.camera.fov = THREE.MathUtils.lerp(this.camera.fov, targetFov, rawDt * 6);
-      this.camera.updateProjectionMatrix();
+      if (Math.abs(this.camera.fov - targetFov) > 0.08) {
+        this.camera.fov = THREE.MathUtils.lerp(this.camera.fov, targetFov, rawDt * 6);
+        this.camera.updateProjectionMatrix();
+      }
 
       let sx = 0, sy = 0;
       if (this.shakeTimer > 0) {
         this.shakeTimer -= rawDt;
-        sx = (Math.random() - 0.5) * 0.36;
-        sy = (Math.random() - 0.5) * 0.28;
+        sx = (Math.random() - 0.5) * 0.32;
+        sy = (Math.random() - 0.5) * 0.24;
       }
 
       if (this.cameraPreset === 'showroom') {
@@ -1547,19 +1715,15 @@ export class RunnerController {
         const backDist = this.cameraPreset === 'drift' ? 8.0 : 9.4;
         const height = this.cameraPreset === 'drift' ? 2.55 : 3.6;
         const sideSwing = THREE.MathUtils.clamp(-vL * 0.22, -3.4, 3.4);
-        const desiredCam = new THREE.Vector3(
+        this._v3.set(
           this.pos.x - nfX * backDist + nrX * sideSwing + sx,
           height + sy,
           this.pos.z - nfZ * backDist + nrZ * sideSwing
         );
         const lookDir = this.isReversing ? -6 : 14;
-        const desiredLook = new THREE.Vector3(
-          this.pos.x + nfX * lookDir,
-          1.25,
-          this.pos.z + nfZ * lookDir
-        );
-        this.camPos.lerp(desiredCam, Math.min(1, rawDt * 9));
-        this.camLook.lerp(desiredLook, Math.min(1, rawDt * 11));
+        this._v4.set(this.pos.x + nfX * lookDir, 1.25, this.pos.z + nfZ * lookDir);
+        this.camPos.lerp(this._v3, Math.min(1, rawDt * 9));
+        this.camLook.lerp(this._v4, Math.min(1, rawDt * 11));
         this.camera.position.copy(this.camPos);
         this.camera.lookAt(this.camLook);
       }
@@ -1583,6 +1747,8 @@ export class RunnerController {
       const p = this.playerRoot.position;
       this.camera.position.set(p.x + Math.sin(ang) * 6.8, 1.9 + Math.sin(this.elapsed * 0.5) * 0.25, p.z + Math.cos(ang) * 6.8);
       this.camera.lookAt(p.x, 0.72, p.z);
+      this.moonLight.position.set(p.x + 18, 34, p.z + 16);
+      this.moonLight.target.position.set(p.x, 0, p.z);
       this.activeRig.update(this.elapsed, rawDt, 0, Math.sin(this.elapsed * 0.8) * 0.5, 0, false, false, false);
       this.audio.updateVehicleAudio({
         rpmPct: 12,
@@ -1598,6 +1764,7 @@ export class RunnerController {
         inGame: false,
       });
     } else {
+      // Full-screen modals (paused/reading/portfolio/gameover): quiet audio & skip rain loop
       this.audio.updateVehicleAudio({
         rpmPct: 10,
         speedRatio: 0,
@@ -1611,6 +1778,12 @@ export class RunnerController {
         isDrone: this.vehicleType === 'drone',
         inGame: false,
       });
+      this.hudAccum += rawDt;
+      if (this.hudAccum >= 0.25) {
+        this.hudAccum = 0;
+        this.emitHud();
+      }
+      return;
     }
 
     // Smoke & sparks update
@@ -1626,11 +1799,14 @@ export class RunnerController {
       sp.sprite.scale.setScalar(sp.isSpark ? 0.35 * (1 - f * 0.6) : 0.9 + f * 2.4);
     }
 
-    // Rain wraps around camera
+    // Rain wraps around camera (only updates active drawRange count!)
     if (this.rainEnabled) {
-      const arr = (this.rainGeo.getAttribute('position') as THREE.BufferAttribute).array as Float32Array;
+      const posAttr = this.rainGeo.getAttribute('position') as THREE.BufferAttribute;
+      const arr = posAttr.array as Float32Array;
       const cp = this.camera.position;
-      for (let i = 0; i < this.rainSpeed.length; i++) {
+      const activeVerts = this.rainGeo.drawRange.count;
+      const activeLines = activeVerts > 0 ? Math.min(this.rainSpeed.length, activeVerts / 2) : this.rainSpeed.length;
+      for (let i = 0; i < activeLines; i++) {
         const k = i * 6;
         const dy = this.rainSpeed[i] * rawDt;
         arr[k + 1] -= dy; arr[k + 4] -= dy;
@@ -1642,7 +1818,7 @@ export class RunnerController {
           arr[k + 3] = rx + 0.08; arr[k + 4] = ry + 0.72; arr[k + 5] = rz + 0.14;
         }
       }
-      this.rainGeo.getAttribute('position').needsUpdate = true;
+      posAttr.needsUpdate = true;
     }
 
     this.speedLines.position.copy(this.camera.position);
@@ -1653,15 +1829,63 @@ export class RunnerController {
       rawDt * 8
     );
 
+    this.renderer.info.reset();
     this.composer.render();
+
+    // Adaptive quality frame-time governor with hysteresis (AUTO mode only!)
+    const frameMs = rawDt * 1000;
+    this.frameTimeSum += frameMs;
+    this.frameTimeCount++;
+    if (this.qualityCooldown > 0) this.qualityCooldown -= rawDt;
 
     this.fpsFrames++;
     this.fpsAccum += rawDt;
     if (this.fpsAccum >= 0.5) {
       this.currentFps = Math.round(this.fpsFrames / this.fpsAccum);
+      const avgMs = this.frameTimeCount > 0 ? this.frameTimeSum / this.frameTimeCount : frameMs;
+      this.frameTimeSum = 0;
+      this.frameTimeCount = 0;
       this.fpsFrames = 0;
       this.fpsAccum = 0;
+
+      if (this.quality === 'auto' && this.qualityCooldown <= 0 && this.mode === 'running') {
+        if (avgMs > 36 && this.resolvedQuality !== 'performance') {
+          this.lowPerfStreak++;
+          this.highPerfStreak = 0;
+          if (this.lowPerfStreak >= 4) {
+            this.lowPerfStreak = 0;
+            this.qualityCooldown = 6.0;
+            this.applyResolvedQuality(this.resolvedQuality === 'high' ? 'balanced' : 'performance');
+          }
+        } else if (avgMs < 18.5 && this.resolvedQuality !== 'high') {
+          this.highPerfStreak++;
+          this.lowPerfStreak = 0;
+          if (this.highPerfStreak >= 12) {
+            this.highPerfStreak = 0;
+            this.qualityCooldown = 8.0;
+            this.applyResolvedQuality(this.resolvedQuality === 'performance' ? 'balanced' : 'high');
+          }
+        } else {
+          this.lowPerfStreak = 0;
+          this.highPerfStreak = 0;
+        }
+      }
+
+      if (this.perfMonitor.isVisible) {
+        const size = this.renderer.getDrawingBufferSize(this._v1 as unknown as THREE.Vector2);
+        this.perfMonitor.update({
+          fps: this.currentFps,
+          frameMs: avgMs,
+          drawCalls: this.renderer.info.render.calls,
+          triangles: this.renderer.info.render.triangles,
+          profile: this.resolvedQuality,
+          autoMode: this.quality === 'auto',
+          resolution: `${Math.round(size.x)}×${Math.round(size.y)}`,
+          gpu: '',
+        });
+      }
     }
+
     this.hudAccum += rawDt;
     if (this.hudAccum >= 0.08) {
       this.hudAccum = 0;
@@ -1671,10 +1895,38 @@ export class RunnerController {
 
   public dispose(): void {
     cancelAnimationFrame(this.rafId);
+    document.body.classList.remove('driving-active');
     window.removeEventListener('resize', this.onResizeBound);
     window.removeEventListener('keydown', this.onKeyDownBound);
     window.removeEventListener('keyup', this.onKeyUpBound);
     window.removeEventListener('deviceorientation', this.onOrientationBound);
+    document.removeEventListener('visibilitychange', this.onVisibilityBound);
+    document.removeEventListener('touchmove', this.onTouchMoveBound);
+
+    this.scene.traverse((obj) => {
+      if (obj instanceof THREE.Mesh || obj instanceof THREE.LineSegments || obj instanceof THREE.Sprite) {
+        obj.geometry?.dispose();
+        const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+        for (const m of mats) {
+          if (!m) continue;
+          const anyM = m as unknown as Record<string, unknown>;
+          ['map', 'roughnessMap', 'normalMap', 'aoMap', 'emissiveMap'].forEach((k) => {
+            const tex = anyM[k];
+            if (tex && typeof (tex as THREE.Texture).dispose === 'function') {
+              (tex as THREE.Texture).dispose();
+            }
+          });
+          m.dispose();
+        }
+      }
+    });
+
+    this.envTex?.dispose();
+    this.softTex?.dispose();
+    this.composer.renderTarget1.dispose();
+    this.composer.renderTarget2.dispose();
+    this.audio.dispose();
+    this.perfMonitor.dispose();
     this.renderer.dispose();
   }
 }

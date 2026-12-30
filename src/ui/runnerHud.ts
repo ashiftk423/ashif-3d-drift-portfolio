@@ -364,6 +364,7 @@ export class RunnerHUD {
                 <button class="menu-item" data-veh="car"><span>INTERCEPTOR-X Car</span><span style="color:var(--cyan)">DRIVE</span></button>
                 <button class="menu-item" data-veh="drone"><span>AMY-DRONE Quad</span><span style="color:var(--magenta)">FLY</span></button>
                 <button class="menu-item" id="btn-menu-gyro"><span>Gyro Steering (Mobile)</span><span id="gyro-lbl" style="color:var(--amber)">OFF</span></button>
+                <button class="menu-item" id="btn-gyro-cal" style="font-size:12px"><span>Recalibrate Gyro Center</span><span style="color:var(--cyan)">◎</span></button>
                 <button class="menu-item" id="btn-restart"><span>Reset To Start</span><span style="color:var(--amber)">↻</span></button>
                 <button class="menu-item" id="btn-title"><span>Go Home / Title</span><span>⌂</span></button>
               </div>
@@ -371,11 +372,13 @@ export class RunnerHUD {
 
             <div class="menu-section">
               <h3>GRAPHICS &amp; LUT GRADE</h3>
-              <div class="quality-row">
-                <button class="quality-btn" data-q="performance">PERF</button>
-                <button class="quality-btn active" data-q="balanced">BALANCED</button>
+              <div class="grade-grid" style="margin-bottom:4px">
+                <button class="quality-btn active" data-q="auto">AUTO</button>
+                <button class="quality-btn" data-q="performance">LOW</button>
+                <button class="quality-btn" data-q="balanced">MED</button>
                 <button class="quality-btn" data-q="high">HIGH</button>
               </div>
+              <div id="quality-resolved-lbl" style="font-family:var(--font-mono);font-size:9.5px;color:var(--text-muted);margin-bottom:6px">ACTIVE: AUTO</div>
               <div class="grade-grid">
                 <button class="quality-btn active" data-grade="neo-noir">NOIR</button>
                 <button class="quality-btn" data-grade="blade-runner">BLADE</button>
@@ -386,6 +389,10 @@ export class RunnerHUD {
                 <button class="menu-item" id="btn-rain"><span>Rain Effect</span><span id="rain-lbl" style="color:var(--emerald)">ON</span></button>
                 <button class="menu-item" id="btn-audio"><span>Audio Synth</span><span id="audio-lbl" style="color:var(--emerald)">ON</span></button>
               </div>
+              <label class="vol-label">
+                <span>MASTER VOLUME <b id="vol-pct">34%</b></span>
+                <input type="range" id="vol-slider" min="0" max="100" step="2" value="34" />
+              </label>
             </div>
           </div>
         </div>
@@ -459,6 +466,14 @@ export class RunnerHUD {
     this.root.querySelector('#hud-cam')!.addEventListener('click', () => this.ctrl.cycleCamera());
     this.root.querySelector('#hud-gyro')!.addEventListener('click', () => void this.ctrl.toggleGyro());
     this.root.querySelector('#btn-menu-gyro')!.addEventListener('click', () => void this.ctrl.toggleGyro());
+    this.root.querySelector('#btn-gyro-cal')!.addEventListener('click', () => {
+      this.ctrl.recalibrateGyro();
+      this.showToast({ title: 'GYRO CALIBRATED', subtitle: 'Current tilt set as neutral straight', accent: '#00f0ff' });
+    });
+    this.root.querySelector('#vol-slider')!.addEventListener('input', (e) => {
+      const pct = Number((e.target as HTMLInputElement).value);
+      this.ctrl.setVolume(pct / 100);
+    });
     this.root.querySelector('#btn-restart')!.addEventListener('click', () => this.ctrl.restartRun());
     this.root.querySelector('#btn-rain')!.addEventListener('click', () => this.ctrl.toggleRain());
     this.root.querySelector('#btn-audio')!.addEventListener('click', () => this.ctrl.toggleAudio());
@@ -633,6 +648,13 @@ export class RunnerHUD {
     if (audioLbl) audioLbl.textContent = snap.audioEnabled ? 'ON' : 'OFF';
     const gyroLbl = this.root.querySelector('#gyro-lbl');
     if (gyroLbl) gyroLbl.textContent = snap.gyroEnabled ? 'ON' : 'OFF';
+    const qLbl = this.root.querySelector('#quality-resolved-lbl');
+    if (qLbl) {
+      const label = snap.resolvedQuality === 'performance' ? 'LOW' : snap.resolvedQuality === 'balanced' ? 'MEDIUM' : 'HIGH';
+      qLbl.textContent = snap.quality === 'auto' ? `ACTIVE: AUTO (${label})` : `ACTIVE: ${label}`;
+    }
+    const volPct = this.root.querySelector('#vol-pct');
+    if (volPct) volPct.textContent = `${Math.round(snap.volume * 100)}%`;
 
     this.root.querySelectorAll<HTMLButtonElement>('[data-veh]').forEach((b) => b.classList.toggle('active', b.dataset.veh === snap.vehicle));
     this.root.querySelectorAll<HTMLButtonElement>('[data-q]').forEach((b) => b.classList.toggle('active', b.dataset.q === snap.quality));
