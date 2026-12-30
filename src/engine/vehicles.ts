@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { createVolumetricBeamMaterial } from './shaders';
 
 export interface VehicleRig {
   root: THREE.Group;
@@ -347,21 +348,16 @@ export function buildCyberCar(
     rotorMat: new THREE.MeshStandardMaterial({ color: '#8896a8', roughness: 0.35, metalness: 0.9 }),
   };
 
-  // Dual subtle forward volumetric headlight cones casting glow into the night rain!
-  const beamConeGeo = new THREE.ConeGeometry(1.5, 10.5, 12, 1, true);
-  beamConeGeo.rotateX(-Math.PI / 2);
-  beamConeGeo.translate(0, 0, -5.25);
-  const beamConeMat = new THREE.MeshBasicMaterial({
-    color: '#c8ecff',
-    transparent: true,
-    opacity: 0.055,
-    blending: THREE.AdditiveBlending,
-    depthWrite: false,
-    side: THREE.DoubleSide,
-  });
+  // Dual soft Fresnel-feathered volumetric headlight cones projecting forward along -Z!
+  const beamConeGeo = new THREE.ConeGeometry(1.45, 9.5, 16, 1, true);
+  // Tip at headlight (z = 0), wide end projecting forward (-Z) & slightly downward
+  beamConeGeo.rotateX(Math.PI / 2);
+  beamConeGeo.translate(0, 0, -4.75);
+  const beamConeMat = createVolumetricBeamMaterial('#c8ecff', 0.14, 0.22);
   for (const sx of [-0.68, 0.68]) {
     const bc = new THREE.Mesh(beamConeGeo, beamConeMat);
     bc.position.set(sx, 0.44, -2.1);
+    bc.rotation.x = -0.05;
     bodyTilt.add(bc);
   }
 
